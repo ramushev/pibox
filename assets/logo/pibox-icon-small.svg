@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-labelledby="t">
+  <title id="t">pibox: two eyes peeking out of an open cardboard box stamped with pi</title>
+  <g stroke="#111418" stroke-width="6" stroke-linejoin="round">
+    <path d="M18 34L8 16L44 14L50 34Z" fill="#D9A062"/>
+    <path d="M50 34L56 14L92 16L82 34Z" fill="#D9A062"/>
+    <rect x="18" y="34" width="64" height="20" fill="#5A3518"/>
+  </g>
+  <circle cx="38" cy="48" r="10" fill="#FFFFFF"/>
+  <circle cx="62" cy="48" r="10" fill="#FFFFFF"/>
+  <circle cx="39.5" cy="49.5" r="5" fill="#111418"/>
+  <circle cx="63.5" cy="49.5" r="5" fill="#111418"/>
+  <rect x="14" y="52" width="72" height="38" rx="5" fill="#E0A967" stroke="#111418" stroke-width="6" stroke-linejoin="round"/>
+</svg>

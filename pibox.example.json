@@ -1,0 +1,20 @@
+{
+  "model": "local/MODEL-ID",
+  "providers": {
+    "local": {
+      "name": "Local server",
+      "baseUrl": "http://localhost:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "models": [
+        { "id": "MODEL-ID", "contextWindow": 131072 }
+      ]
+    }
+  },
+  "sandbox": {
+    "packages": [],
+    "toolchains": ["rust", "go"],
+    "env": {},
+    "runArgs": []
+  }
+}
