@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -47,6 +48,7 @@ const PASSED_ENV: &[&str] = &[
 
 /// Folders that are never a project: mounting one would hand the agent the
 /// system, or mount over the container's own.
+#[cfg(unix)]
 const SYSTEM_DIRS: &[&str] = &[
     "/bin",
     "/boot",
@@ -74,6 +76,16 @@ const SYSTEM_DIRS: &[&str] = &[
     "/private/etc",
     "/private/tmp",
     "/private/var",
+];
+
+/// Windows folders that are never a project. A drive's root is refused too.
+#[cfg(windows)]
+const SYSTEM_DIRS: &[&str] = &[
+    r"C:\Windows",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
+    r"C:\ProgramData",
+    r"C:\Users",
 ];
 
 pub fn main(argv: Vec<OsString>) -> Result<ExitCode> {
@@ -104,12 +116,10 @@ fn run(options: Options, dir: Option<&str>, args: Vec<String>) -> Result<ExitCod
         .map_err(|e| Error::new(format!("cannot read the current directory: {e}")))?;
     let project = resolve_project(dir, &cwd)?;
     if !options.allow_any_dir {
-        let home = env("HOME")
-            .filter(|h| h.starts_with('/'))
-            .map(PathBuf::from);
-        check_project(&project, home.as_deref())?;
+        check_project(&project, config::home_dir(&env).as_deref())?;
     }
     let project_str = utf8(&project)?;
+    let workdir = container_path(&project_str)?;
 
     let config = match config::locate(options.config.as_deref(), &env) {
         Some((path, required)) => config::load(&path, required)?.unwrap_or_default(),
@@ -129,6 +139,7 @@ fn run(options: Options, dir: Option<&str>, args: Vec<String>) -> Result<ExitCod
         name: container_name(&project),
         image: image.tag.clone(),
         project: project_str,
+        workdir,
         home: utf8(&home)?,
         tty: io::stdin().is_terminal() && io::stdout().is_terminal(),
         env: container_env(&config, &env, host_timezone()),
@@ -179,7 +190,7 @@ fn resolve_project(dir: Option<&str>, cwd: &Path) -> Result<PathBuf> {
             runtime::shell_quote(dir)
         )
     };
-    match cwd.join(dir).canonicalize() {
+    match canonical(&cwd.join(dir)) {
         Ok(path) if path.is_dir() => Ok(path),
         Ok(_) => Err(Error::usage(format!("{dir}: not a directory{}", hint()))),
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -199,11 +210,11 @@ fn check_project(project: &Path, home: Option<&Path>) -> Result<()> {
             project.display()
         )))
     };
-    if project == Path::new("/") {
+    if project.parent().is_none() {
         return refuse("the root folder");
     }
     if let Some(home) = home {
-        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        let home = canonical(home).unwrap_or_else(|_| home.to_path_buf());
         if home == project {
             return refuse("your home directory");
         }
@@ -217,22 +228,68 @@ fn check_project(project: &Path, home: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// `canonicalize`, but without the `\\?\` prefix it puts on Windows paths,
+/// which container runtimes do not take.
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    Ok(match path.to_str() {
+        Some(s) if s.starts_with(r"\\?\") => PathBuf::from(strip_verbatim(s)),
+        _ => path,
+    })
+}
+
+fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
+}
+
+/// Where the project is mounted in the container. On macOS and Linux that is
+/// its own path. A Windows path has no place in a Linux container, so
+/// `D:\work\app` becomes `/mnt/d/work/app`, as WSL names it.
+fn container_path(project: &str) -> Result<String> {
+    if cfg!(windows) {
+        windows_container_path(project)
+    } else {
+        Ok(project.to_string())
+    }
+}
+
+fn windows_container_path(path: &str) -> Result<String> {
+    let drive = match path.as_bytes() {
+        [d, b':'] | [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => d.to_ascii_lowercase(),
+        _ => {
+            return Err(Error::usage(format!(
+                "{path}: pibox mounts folders on a drive, such as D:\\work\\app, not network folders"
+            )));
+        }
+    };
+    let rest = path[2..].trim_matches('\\').replace('\\', "/");
+    Ok(if rest.is_empty() {
+        format!("/mnt/{}", drive as char)
+    } else {
+        format!("/mnt/{}/{rest}", drive as char)
+    })
+}
+
 /// Where pibox keeps the container's home: `$PIBOX_DATA_DIR`, else
 /// `$XDG_DATA_HOME/pibox`, else `~/.local/share/pibox`.
 fn data_dir(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
     if let Some(dir) = env(DATA_DIR_ENV).filter(|d| !d.is_empty()) {
-        if !dir.starts_with('/') {
+        if !Path::new(&dir).is_absolute() {
             return Err(Error::new(format!(
                 "{DATA_DIR_ENV} must be an absolute path, not {dir:?}"
             )));
         }
         return Ok(PathBuf::from(dir));
     }
-    if let Some(dir) = env("XDG_DATA_HOME").filter(|d| d.starts_with('/')) {
+    if let Some(dir) = env("XDG_DATA_HOME").filter(|d| Path::new(d).is_absolute()) {
         return Ok(Path::new(&dir).join("pibox"));
     }
-    match env("HOME").filter(|h| h.starts_with('/')) {
-        Some(home) => Ok(Path::new(&home).join(".local/share/pibox")),
+    match config::home_dir(env) {
+        Some(home) => Ok(home.join(".local").join("share").join("pibox")),
         None => Err(Error::new(format!("HOME is not set; set {DATA_DIR_ENV}"))),
     }
 }
@@ -241,10 +298,7 @@ fn data_dir(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
 /// create it as root) and write pi's models.json from the config.
 fn prepare_home(home: &Path, models: Option<&serde_json::Value>) -> Result<()> {
     let agent_dir = home.join(".pi").join("agent");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&agent_dir)
+    create_private_dir(&agent_dir)
         .map_err(|e| Error::new(format!("cannot create {}: {e}", agent_dir.display())))?;
 
     if let Some(models) = models {
@@ -256,15 +310,24 @@ fn prepare_home(home: &Path, models: Option<&serde_json::Value>) -> Result<()> {
     Ok(())
 }
 
+/// Create a folder, and its parents, that only its owner can open. (On
+/// Windows, folders in the user's profile are private already.)
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)
+}
+
 /// Write a file readable only by its owner, replacing it in one step.
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&tmp)?;
     file.write_all(text.as_bytes())?;
     drop(file);
     fs::rename(&tmp, path)
@@ -444,10 +507,7 @@ fn init_config(flag: Option<&Path>) -> Result<()> {
         return Err(Error::new(format!("{} already exists", path.display())));
     }
     if let Some(dir) = path.parent() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        create_private_dir(dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", dir.display())))?;
     }
     write_private(&path, config::EXAMPLE)
@@ -497,6 +557,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn project_guard() {
         let home = Path::new("/home/alice");
         assert!(check_project(Path::new("/home/alice/app"), Some(home)).is_ok());
@@ -509,8 +570,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn windows_project_guard() {
+        let home = Path::new(r"C:\Users\alice");
+        assert!(check_project(Path::new(r"C:\Users\alice\app"), Some(home)).is_ok());
+        assert!(check_project(Path::new(r"D:\work\app"), Some(home)).is_ok());
+        assert!(check_project(Path::new(r"D:\"), Some(home)).is_err());
+        assert!(check_project(Path::new(r"C:\Users\alice"), Some(home)).is_err());
+        assert!(check_project(Path::new(r"C:\Users"), Some(home)).is_err());
+        assert!(check_project(Path::new(r"C:\Windows"), None).is_err());
+    }
+
+    #[test]
+    fn windows_paths_get_a_container_path() {
+        let path = |p: &str| windows_container_path(p).unwrap();
+        assert_eq!(path(r"D:\work\app"), "/mnt/d/work/app");
+        assert_eq!(
+            path(r"c:\Users\Alice\My Projects\x"),
+            "/mnt/c/Users/Alice/My Projects/x"
+        );
+        assert_eq!(path(r"E:\"), "/mnt/e");
+        assert!(windows_container_path(r"\\server\share\app").is_err());
+        assert!(windows_container_path("/Users/alice/app").is_err());
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped() {
+        assert_eq!(strip_verbatim(r"\\?\D:\work"), r"D:\work");
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share"), r"\\srv\share");
+        assert_eq!(strip_verbatim("/Users/alice"), "/Users/alice");
+    }
+
+    #[test]
     fn project_resolution() {
-        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let cwd = canonical(&std::env::temp_dir()).unwrap();
         assert_eq!(resolve_project(None, &cwd).unwrap(), cwd);
         assert_eq!(resolve_project(Some("."), &cwd).unwrap(), cwd);
         let err = resolve_project(Some("fix the tests"), &cwd)
@@ -523,6 +616,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn data_dir_order() {
         let env = |k: &str| match k {
             "HOME" => Some("/h".to_string()),
@@ -611,11 +705,14 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             models
         );
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         prepare_home(&home, None).unwrap();
         assert!(
             path.exists(),

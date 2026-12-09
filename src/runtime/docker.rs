@@ -89,11 +89,11 @@ impl Runtime for Docker {
             // Docker Desktop has host.docker.internal; Linux needs this.
             format!("--add-host={}:host-gateway", self.host_alias()),
             "--mount".into(),
-            bind_mount(&spec.project, &spec.project),
+            bind_mount(&spec.project, &spec.workdir),
             "--mount".into(),
             bind_mount(&spec.home, CONTAINER_HOME),
             "--workdir".into(),
-            spec.project.clone(),
+            spec.workdir.clone(),
         ]);
 
         let mut env = Vec::new();
@@ -146,6 +146,7 @@ mod tests {
             name: "pibox-app-1".into(),
             image: "pibox-501:abc".into(),
             project: "/Users/alice/app".into(),
+            workdir: "/Users/alice/app".into(),
             home: "/Users/alice/.local/share/pibox/home".into(),
             tty: true,
             env: BTreeMap::from([
@@ -180,6 +181,25 @@ mod tests {
         assert!(
             run.args
                 .contains(&"--add-host=host.docker.internal:host-gateway".to_string())
+        );
+    }
+
+    #[test]
+    fn a_windows_folder_is_mounted_at_its_container_path() {
+        let run = Docker::new("docker").run(&RunSpec {
+            project: r"D:\work\app".into(),
+            workdir: "/mnt/d/work/app".into(),
+            ..spec()
+        });
+        assert!(has_pair(
+            &run.args,
+            "--mount",
+            r"type=bind,source=D:\work\app,target=/mnt/d/work/app"
+        ));
+        assert!(has_pair(&run.args, "--workdir", "/mnt/d/work/app"));
+        assert!(
+            run.args
+                .contains(&r"--label=pibox.project=D:\work\app".to_string())
         );
     }
 

@@ -10,6 +10,7 @@ pub use docker::{DOCKER_ENV, Docker};
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Output, Stdio};
 
@@ -22,9 +23,12 @@ pub struct RunSpec {
     /// Container name, unique per session.
     pub name: String,
     pub image: String,
-    /// The project folder on the host, mounted read-write at the same path
-    /// and used as the working directory.
+    /// The project folder on the host, mounted read-write.
     pub project: String,
+    /// Where the project is mounted in the container, and the working
+    /// directory: the host path itself, or a Windows path's `/mnt/<drive>/`
+    /// form.
+    pub workdir: String,
     /// The host folder mounted as the container's home.
     pub home: String,
     /// Attach a terminal (stdin and stdout are terminals).
@@ -119,9 +123,23 @@ impl Invocation {
         child.wait()
     }
 
-    /// Replace this process with it. Returns only if that fails.
+    /// Hand the terminal over to it. On Unix this process becomes the
+    /// command, and the call returns only if that fails. Windows cannot
+    /// replace a process, so there pibox runs the command, waits for it and
+    /// exits with its code: still nothing runs or is cleaned up afterwards.
     pub fn exec(&self) -> io::Error {
-        self.command().exec()
+        #[cfg(unix)]
+        {
+            self.command().exec()
+        }
+        #[cfg(windows)]
+        {
+            console::leave_ctrl_c_to_children();
+            match self.command().status() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(err) => err,
+            }
+        }
     }
 
     /// The command line, quoted for a POSIX shell. Values passed through the
@@ -132,6 +150,32 @@ impl Invocation {
             .map(|a| shell_quote(a))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// Ctrl-C in a Windows console goes to every program attached to it. Docker
+/// decides what it does to the container; pibox, waiting for docker, ignores
+/// it rather than exit from under it.
+#[cfg(windows)]
+mod console {
+    type Handler = unsafe extern "system" fn(u32) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<Handler>, add: i32) -> i32;
+    }
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    unsafe extern "system" fn ignore_interrupts(event: u32) -> i32 {
+        i32::from(event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
+    }
+
+    pub fn leave_ctrl_c_to_children() {
+        // SAFETY: the handler is a function that lives as long as the
+        // process and only looks at its argument.
+        unsafe { SetConsoleCtrlHandler(Some(ignore_interrupts), 1) };
     }
 }
 
@@ -167,6 +211,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn status_feeds_stdin_and_reports_the_exit_code() {
         let mut ok = Invocation::new("sh", ["-c", "test \"$(cat)\" = hello"]);
         ok.stdin = Some("hello".into());

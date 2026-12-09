@@ -116,11 +116,24 @@ pub fn locate(
 
 /// `$XDG_CONFIG_HOME/pibox/config.json`, else `~/.config/pibox/config.json`.
 pub fn default_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let base = match env("XDG_CONFIG_HOME").filter(|d| d.starts_with('/')) {
+    let base = match env("XDG_CONFIG_HOME").filter(|d| Path::new(d).is_absolute()) {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(".config"),
+        None => home_dir(env)?.join(".config"),
     };
     Some(base.join("pibox").join("config.json"))
+}
+
+/// The user's home folder: `$HOME`, else, on Windows, `%USERPROFILE%`.
+pub fn home_dir(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let absolute = |dir: &String| Path::new(dir).is_absolute();
+    env("HOME")
+        .filter(absolute)
+        .or_else(|| {
+            env("USERPROFILE")
+                .filter(|_| cfg!(windows))
+                .filter(absolute)
+        })
+        .map(PathBuf::from)
 }
 
 /// Read and check the config file. `Ok(None)` when it is optional and missing.
@@ -525,6 +538,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn home_is_home_and_userprofile_counts_only_on_windows() {
+        let env = |k: &str| (k == "HOME").then(|| "/h".to_string());
+        assert_eq!(home_dir(&env), Some(PathBuf::from("/h")));
+        let env = |k: &str| (k == "HOME").then(|| "relative".to_string());
+        assert_eq!(home_dir(&env), None);
+        let env = |k: &str| (k == "USERPROFILE").then(|| "/u".to_string());
+        assert_eq!(home_dir(&env), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn userprofile_stands_in_for_home_on_windows() {
+        let env = |k: &str| (k == "USERPROFILE").then(|| r"C:\Users\alice".to_string());
+        assert_eq!(home_dir(&env), Some(PathBuf::from(r"C:\Users\alice")));
+        assert_eq!(
+            default_path(&env),
+            Some(PathBuf::from(r"C:\Users\alice\.config\pibox\config.json"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn locate_prefers_flag_then_env_then_default() {
         let env = |k: &str| match k {
             "HOME" => Some("/home/u".to_string()),

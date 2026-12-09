@@ -2,8 +2,8 @@
 //!
 //!   pibox [options] [DIR] [pi arguments...]
 
-#[cfg(not(unix))]
-compile_error!("pibox supports macOS and Linux");
+#[cfg(not(any(unix, windows)))]
+compile_error!("pibox supports macOS, Linux and Windows");
 
 mod cli;
 mod config;

@@ -1,5 +1,8 @@
 //! Runs the pibox binary against a fake docker that logs what it is asked
 //! to do, so the whole flow is tested without Docker.
+//!
+//! The fake docker is a shell script, so these run on macOS and Linux.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

@@ -34,6 +34,7 @@ pub struct HostUser {
 }
 
 impl HostUser {
+    #[cfg(unix)]
     pub fn current() -> Self {
         // SAFETY: getuid and getgid cannot fail and have no side effects.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -53,7 +54,23 @@ impl HostUser {
             gid,
         }
     }
+
+    /// Windows users have no uid or gid. Any user in the container can
+    /// write to a mounted Windows folder, so the usual first user's ids do.
+    #[cfg(windows)]
+    pub fn current() -> Self {
+        let name = std::env::var("USERNAME").ok().map(|n| n.to_lowercase());
+        Self {
+            name: sanitize_user_name(name.as_deref()),
+            uid: WINDOWS_UID,
+            gid: WINDOWS_UID,
+        }
+    }
 }
+
+/// The uid and gid of the container user on Windows.
+#[cfg(windows)]
+const WINDOWS_UID: u32 = 1000;
 
 /// The host user name if it is a portable Linux user name that is not a
 /// system account, otherwise `piuser`. It reaches the Dockerfile's shell, so
@@ -82,6 +99,8 @@ pub struct ImageSpec {
 
 impl ImageSpec {
     pub fn new(dockerfile: String, sandbox: &Sandbox, user: &HostUser) -> Self {
+        // A checkout on Windows may have CRLF line ends: same file, same tag.
+        let dockerfile = dockerfile.replace("\r\n", "\n");
         let build_args: Vec<(String, String)> = [
             ("BASE_IMAGE", sandbox.base_image.clone()),
             ("PI_PACKAGE", PI_PACKAGE.to_string()),
@@ -179,6 +198,14 @@ mod tests {
             base,
             ImageSpec::new(DOCKERFILE.into(), &Sandbox::default(), &user()).tag
         );
+
+        let crlf = ImageSpec::new(
+            DOCKERFILE.replace('\n', "\r\n"),
+            &Sandbox::default(),
+            &user(),
+        );
+        assert_eq!(crlf.tag, base, "line ends do not change the image");
+        assert!(!crlf.dockerfile.contains('\r'));
 
         let other_file =
             ImageSpec::new(format!("{DOCKERFILE}\n"), &Sandbox::default(), &user()).tag;

@@ -24,7 +24,7 @@ pibox is one Rust binary. Docker is its only container runtime for now; the code
 
 ## Install
 
-You need Docker (Docker Desktop on macOS, Docker Engine on Linux) and Rust 1.88 or later to build.
+You need Docker (Docker Desktop on macOS and Windows, Docker Engine on Linux) and Rust 1.88 or later to build.
 
 ```bash
 cd ~/Projects/pibox
@@ -33,6 +33,16 @@ pibox --init-config           # writes ~/.config/pibox/config.json
 ```
 
 Edit the config (see [Models](#models-the-config-file)), then run `pibox` in a project. The first run builds the sandbox image, which takes a few minutes. Later runs start right away.
+
+### Windows
+
+pibox runs in PowerShell or cmd, with Docker Desktop running Linux containers (its default). A few things differ from macOS and Linux:
+
+- **Paths.** Your folder is mounted at its WSL-style path: `D:\work\app` is `/mnt/d/work/app` in the container. Network folders (`\\server\share`) can't be mounted.
+- **`~` is `%USERPROFILE%`.** The config is `%USERPROFILE%\.config\pibox\config.json`, and the sandbox's home folder is `%USERPROFILE%\.local\share\pibox\home`.
+- **The user.** Windows has no uid or gid, so the container user has uid 1000. Docker Desktop lets it write to your folder.
+- **Running.** Windows can't replace one program with another, so pibox starts `docker run`, waits for it and exits with its exit code.
+- **Refused folders.** A drive's root, `C:\Windows`, `C:\Program Files`, `C:\ProgramData` and `C:\Users`, unless you pass `--allow-any-dir`.
 
 ## Usage
 
@@ -105,7 +115,7 @@ pi runs in the container, so the keys it uses are in the container too, and the 
 
 | | |
 |---|---|
-| **Your folder** | Mounted read-write at the **same path** (`/Users/you/app` is `/Users/you/app` in the container), and it is the working directory. This includes `.git`, so the agent can commit. |
+| **Your folder** | Mounted read-write at the **same path** (`/Users/you/app` is `/Users/you/app` in the container; on [Windows](#windows), `D:\work\app` is `/mnt/d/work/app`), and it is the working directory. This includes `.git`, so the agent can commit. |
 | **Home** | `/home/pi` in the container is `~/.local/share/pibox/home` on your machine (`$PIBOX_DATA_DIR/home`), and is shared by every project. pi's settings, sessions, `/login` credentials, shell history, `npm -g`, `cargo install` and `go install` tools, and cargo's and Go's download and build caches persist there. Sessions are stored by folder path, so `pibox . -c` continues where you left off. |
 | **User** | Your user name, uid and gid, so files the agent creates are yours. `sudo` works without a password. |
 | **Network** | Open. Your machine is `host.docker.internal`. |
@@ -174,7 +184,12 @@ cargo clippy --all-targets
 cargo run -- --dry-run .
 ```
 
-The tests do not need Docker: `tests/fake_docker.rs` runs the real binary with `PIBOX_DOCKER` pointing at a script that logs its arguments.
+The tests do not need Docker: `tests/fake_docker.rs` runs the real binary with `PIBOX_DOCKER` pointing at a script that logs its arguments. That script needs a POSIX shell, so on Windows only the unit tests run. To check the Windows build from macOS or Linux:
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+cargo clippy --all-targets --target x86_64-pc-windows-msvc
+```
 
 ```
 src/
